@@ -224,6 +224,358 @@
     }
   };
 
+  function g2Sections(buf) {
+    const dv = new DataView(buf);
+    const secs = {};
+    let o = 16;
+    while (o + 5 <= buf.byteLength) {
+      if (dv.getUint32(o) === 0x37373737) break;
+      const len = dv.getUint32(o);
+      const n = dv.getUint8(o + 4);
+      if (!len) break;
+      secs[n] = o;
+      o += len;
+    }
+    return secs;
+  }
+  function g2Signed32(dv, o) {
+    const v = dv.getUint32(o);
+    return v & 0x80000000 ? -(v & 0x7fffffff) : v;
+  }
+  function g2Signed16(dv, o) {
+    const v = dv.getUint16(o);
+    return v & 0x8000 ? -(v & 0x7fff) : v;
+  }
+  function g2Grid(buf) {
+    const dv = new DataView(buf);
+    const s3 = g2Sections(buf)[3];
+    if (dv.getUint16(s3 + 12) !== 30) throw new Error('Not a Lambert grid');
+    return {
+      nx: dv.getUint32(s3 + 30), ny: dv.getUint32(s3 + 34),
+      la1: g2Signed32(dv, s3 + 38) / 1e6, lo1: dv.getUint32(s3 + 42) / 1e6,
+      lov: dv.getUint32(s3 + 51) / 1e6,
+      dx: dv.getUint32(s3 + 55) / 1e3, dy: dv.getUint32(s3 + 59) / 1e3,
+      scan: dv.getUint8(s3 + 64),
+      latin1: g2Signed32(dv, s3 + 65) / 1e6, latin2: g2Signed32(dv, s3 + 69) / 1e6,
+      radius: dv.getUint8(s3 + 14) === 6 ? 6371229 : 6367470
+    };
+  }
+  function g2Decode(buf) {
+    const dv = new DataView(buf);
+    const u8 = new Uint8Array(buf);
+    const secs = g2Sections(buf);
+    const s5 = secs[5], s6 = secs[6], s7 = secs[7];
+    const npts = dv.getUint32(s5 + 5);
+    const drt = dv.getUint16(s5 + 9);
+    const R = dv.getFloat32(s5 + 11);
+    const E = g2Signed16(dv, s5 + 15);
+    const D = g2Signed16(dv, s5 + 17);
+    const nbits = dv.getUint8(s5 + 19);
+    const eScale = Math.pow(2, E), dScale = Math.pow(10, -D);
+    if (dv.getUint8(s6 + 5) !== 255) throw new Error('Bitmap not supported');
+    const out = new Float32Array(npts);
+    let bitPos = (s7 + 5) * 8;
+    const readBits = n => {
+      let v = 0;
+      for (let k = 0; k < n; k++) {
+        v = v * 2 + ((u8[bitPos >> 3] >> (7 - (bitPos & 7))) & 1);
+        bitPos++;
+      }
+      return v;
+    };
+    const align = () => { bitPos = (bitPos + 7) & ~7; };
+    if (drt === 0) {
+      for (let i = 0; i < npts; i++) out[i] = (R + (nbits ? readBits(nbits) : 0) * eScale) * dScale;
+      return out;
+    }
+    if (drt !== 2 && drt !== 3) throw new Error('Unsupported packing ' + drt);
+    if (dv.getUint8(s5 + 22) !== 0) throw new Error('Missing values not supported');
+    const ng = dv.getUint32(s5 + 31);
+    const refW = dv.getUint8(s5 + 35), bitsW = dv.getUint8(s5 + 36);
+    const refL = dv.getUint32(s5 + 37), incL = dv.getUint8(s5 + 41);
+    const lastL = dv.getUint32(s5 + 42), bitsL = dv.getUint8(s5 + 46);
+    let order = 0, h1 = 0, h2 = 0, gmin = 0;
+    if (drt === 3) {
+      order = dv.getUint8(s5 + 47);
+      const noct = dv.getUint8(s5 + 48);
+      const rd = signed => {
+        let v = 0;
+        for (let k = 0; k < noct; k++) v = v * 256 + u8[(bitPos >> 3) + k];
+        bitPos += noct * 8;
+        if (signed) { const top = Math.pow(2, noct * 8 - 1); if (v >= top) v = -(v - top); }
+        return v;
+      };
+      if (order >= 1) h1 = rd(true);
+      if (order === 2) h2 = rd(true);
+      gmin = rd(true);
+    }
+    const gref = new Int32Array(ng), gw = new Uint8Array(ng), gl = new Uint32Array(ng);
+    for (let g = 0; g < ng; g++) gref[g] = nbits ? readBits(nbits) : 0;
+    align();
+    for (let g = 0; g < ng; g++) gw[g] = refW + (bitsW ? readBits(bitsW) : 0);
+    align();
+    for (let g = 0; g < ng; g++) gl[g] = refL + (bitsL ? readBits(bitsL) : 0) * incL;
+    align();
+    gl[ng - 1] = lastL;
+    const x = new Float64Array(npts);
+    let n = 0;
+    for (let g = 0; g < ng; g++) {
+      const w = gw[g], len = gl[g], r = gref[g];
+      for (let k = 0; k < len && n < npts; k++) x[n++] = r + (w ? readBits(w) : 0);
+    }
+    if (n !== npts) throw new Error('Unpacked ' + n + ' of ' + npts);
+    if (order === 1) {
+      x[0] = h1;
+      for (let i = 1; i < npts; i++) x[i] = x[i] + gmin + x[i - 1];
+    } else if (order === 2) {
+      x[0] = h1; x[1] = h2;
+      for (let i = 2; i < npts; i++) x[i] = x[i] + gmin + 2 * x[i - 1] - x[i - 2];
+    }
+    for (let i = 0; i < npts; i++) out[i] = (R + x[i] * eScale) * dScale;
+    return out;
+  }
+  function lccSetup(g) {
+    const rad = Math.PI / 180;
+    const p1 = g.latin1 * rad, p2 = g.latin2 * rad;
+    const n = Math.abs(p1 - p2) < 1e-9 ? Math.sin(p1)
+      : Math.log(Math.cos(p1) / Math.cos(p2)) / Math.log(Math.tan(Math.PI / 4 + p2 / 2) / Math.tan(Math.PI / 4 + p1 / 2));
+    const F = Math.cos(p1) * Math.pow(Math.tan(Math.PI / 4 + p1 / 2), n) / n;
+    const lov = ((g.lov + 540) % 360 - 180) * rad;
+    const xy = (lat, lon) => {
+      const rho = g.radius * F / Math.pow(Math.tan(Math.PI / 4 + lat * rad / 2), n);
+      let dl = ((lon * rad - lov + 3 * Math.PI) % (2 * Math.PI)) - Math.PI;
+      return [rho * Math.sin(n * dl), -rho * Math.cos(n * dl)];
+    };
+    const o = xy(g.la1, ((g.lo1 + 540) % 360) - 180);
+    return (lat, lon) => {
+      const p = xy(lat, lon);
+      return [(p[0] - o[0]) / g.dx, (p[1] - o[1]) / g.dy];
+    };
+  }
+
+  function ptWorkerMain() {
+    const HRRR = 'https://noaa-hrrr-bdp-pds.s3.amazonaws.com';
+    const FIELDS = { t2m: ':TMP:2 m above ground:', psfc: ':PRES:surface:', t1000: ':TMP:1000 mb:', t925: ':TMP:925 mb:', t850: ':TMP:850 mb:', t700: ':TMP:700 mb:', t500: ':TMP:500 mb:', csnow: ':CSNOW:surface:', cicep: ':CICEP:surface:', cfrzr: ':CFRZR:surface:', crain: ':CRAIN:surface:', land: ':LAND:surface:' };
+    const LEVELS = [1000, 925, 850, 700, 500];
+    const BANDS = { 1: 0, 6: 0, 7: 0, 10: 0, 91: 0, 96: 0, 3: 1 };
+    const STEP = 3, NODE = 6;
+    const hours = new Map(), loading = new Map();
+    let grid = null, proj = null, cmap = null, cmapKey = '', obs = null, obsAt = 0, obsP = null;
+    const p2 = n => String(n).padStart(2, '0');
+
+    function store(msgs) {
+      if (!grid) { grid = g2Grid(msgs.t2m); proj = lccSetup(grid); }
+      const t2 = g2Decode(msgs.t2m), ps = g2Decode(msgs.psfc), n = t2.length;
+      const tmax = new Float32Array(n).fill(-Infinity);
+      for (let li = 0; li < LEVELS.length; li++) {
+        const t = g2Decode(msgs['t' + LEVELS[li]]), pa = LEVELS[li] * 100;
+        for (let i = 0; i < n; i++) if (ps[i] - pa > 25 && t[i] > tmax[i]) tmax[i] = t[i];
+      }
+      const cs = g2Decode(msgs.csnow), ci = g2Decode(msgs.cicep), cf = g2Decode(msgs.cfrzr), cr = g2Decode(msgs.crain), land = g2Decode(msgs.land);
+      const q2 = new Uint16Array(n), qa = new Uint16Array(n), cat = new Uint8Array(n), water = new Uint8Array(n);
+      for (let i = 0; i < n; i++) {
+        q2[i] = Math.max(0, Math.min(65535, Math.round((t2[i] - 150) * 100)));
+        qa[i] = Math.max(0, Math.min(65535, Math.round((tmax[i] - 150) * 100)));
+        cat[i] = ci[i] > 0.5 || cf[i] > 0.5 ? 3 : cs[i] > 0.5 ? 2 : cr[i] > 0.5 ? 1 : 0;
+        if (land[i] < 0.5) water[i] = 1;
+      }
+      return { t2: q2, ta: qa, cat, water };
+    }
+
+    async function hour(vMs) {
+      if (hours.has(vMs)) return hours.get(vMs);
+      if (loading.has(vMs)) return loading.get(vMs);
+      const p = (async () => {
+        const startBack = Date.now() - (vMs - 36e5) < 65 * 60000 ? 2 : 1;
+        for (let back = startBack; back <= 3; back++) {
+          const run = new Date(vMs - back * 36e5);
+          const base = HRRR + '/hrrr.' + run.getUTCFullYear() + p2(run.getUTCMonth() + 1) + p2(run.getUTCDate()) + '/conus/hrrr.t' + p2(run.getUTCHours()) + 'z.wrfsfcf' + p2(back) + '.grib2';
+          let r;
+          try { r = await fetch(base + '.idx', { signal: AbortSignal.timeout(15000) }); } catch (e) { continue; }
+          if (!r.ok) continue;
+          const lines = (await r.text()).trim().split('\n');
+          const ranges = {};
+          let ok = true;
+          for (const k of Object.keys(FIELDS)) {
+            const i = lines.findIndex(l => l.includes(FIELDS[k]));
+            if (i < 0 || i + 1 >= lines.length) { ok = false; break; }
+            ranges[k] = [+lines[i].split(':')[1], +lines[i + 1].split(':')[1] - 1];
+          }
+          if (!ok) continue;
+          const msgs = {};
+          let h;
+          try {
+            await Promise.all(Object.keys(ranges).map(async k => {
+              const rr = await fetch(base, { headers: { Range: 'bytes=' + ranges[k][0] + '-' + ranges[k][1] }, signal: AbortSignal.timeout(30000) });
+              if (rr.status !== 206) throw new Error('HRRR range ' + rr.status);
+              msgs[k] = await rr.arrayBuffer();
+            }));
+            h = store(msgs);
+          } catch (e) { continue; }
+          hours.set(vMs, h);
+          while (hours.size > 4) hours.delete(hours.keys().next().value);
+          return h;
+        }
+        return null;
+      })();
+      loading.set(vMs, p);
+      try { return await p; } finally { loading.delete(vMs); }
+    }
+
+    async function loadObs() {
+      if (obs && Date.now() - obsAt < 600000) return obs;
+      if (obsP) return obsP;
+      obsP = (async () => {
+        try {
+          const r = await fetch('https://mesonet.agron.iastate.edu/api/1/currents.json?networkclass=ASOS&country=US&minutes=90', { signal: AbortSignal.timeout(15000) });
+          if (!r.ok) throw new Error(r.status);
+          const d = ((await r.json()).data || []).filter(x => x.tmpf != null && x.lat != null && x.lon != null && x.utc_valid);
+          obs = d.map(x => ({ lat: x.lat, lon: x.lon, tk: (x.tmpf - 32) * 5 / 9 + 273.15, t: Date.parse(x.utc_valid) }));
+          obsAt = Date.now();
+        } catch (e) { obsAt = Date.now() - 540000; }
+        return obs;
+      })();
+      try { return await obsP; } finally { obsP = null; }
+    }
+
+    const t2At = (h0, h1, w, c) => (h0.t2[c] + (h1.t2[c] - h0.t2[c]) * w) / 100 + 150;
+
+    function corrField(h0, h1, w, ms) {
+      if (!obs || !obs.length) return null;
+      const nx = grid.nx, ny = grid.ny, NX = Math.ceil(nx / NODE) + 1, NY = Math.ceil(ny / NODE) + 1;
+      const sw = new Float32Array(NX * NY), sr = new Float32Array(NX * NY);
+      const kmPer = grid.dx / 1000, rad = Math.ceil(210 / (kmPer * NODE));
+      for (const o of obs) {
+        const age = Math.abs(ms - o.t) / 60000;
+        if (age > 120) continue;
+        const [fi, fj] = proj(o.lat, o.lon);
+        const i0 = Math.floor(fi), j0 = Math.floor(fj);
+        if (i0 < 0 || j0 < 0 || i0 + 1 >= nx || j0 + 1 >= ny) continue;
+        const a = fi - i0, b = fj - j0, c00 = j0 * nx + i0;
+        const tm = (1 - a) * (1 - b) * t2At(h0, h1, w, c00) + a * (1 - b) * t2At(h0, h1, w, c00 + 1) + (1 - a) * b * t2At(h0, h1, w, c00 + nx) + a * b * t2At(h0, h1, w, c00 + nx + 1);
+        const res = o.tk - tm, aw = Math.exp(-age / 180);
+        const I = fi / NODE, J = fj / NODE;
+        for (let q = Math.max(0, Math.floor(J) - rad); q <= Math.min(NY - 1, Math.ceil(J) + rad); q++) {
+          for (let p = Math.max(0, Math.floor(I) - rad); p <= Math.min(NX - 1, Math.ceil(I) + rad); p++) {
+            const d = Math.hypot(p - I, q - J) * NODE * kmPer;
+            if (d > 210) continue;
+            const wt = Math.exp(-(d / 70) * (d / 70)) * aw;
+            sw[q * NX + p] += wt; sr[q * NX + p] += wt * res;
+          }
+        }
+      }
+      const f = new Float32Array(NX * NY);
+      for (let k = 0; k < f.length; k++) f[k] = sr[k] / (sw[k] + 0.05);
+      return c => {
+        const ci = c % nx, cj = (c - ci) / nx, I = ci / NODE, J = cj / NODE;
+        const p = Math.min(NX - 2, Math.floor(I)), q = Math.min(NY - 2, Math.floor(J)), a = I - p, b = J - q;
+        return (1 - a) * (1 - b) * f[q * NX + p] + a * (1 - b) * f[q * NX + p + 1] + (1 - a) * b * f[(q + 1) * NX + p] + a * b * f[(q + 1) * NX + p + 1];
+      };
+    }
+
+    function rule(t2, ta, snowCall) {
+      if (snowCall && t2 < 275.15 && ta < 274.15) return 1;
+      if (t2 >= 274.261) return 0;
+      if (ta < 273.65) return 1;
+      return 2;
+    }
+
+    function classAt(h0, h1, w, c, corr) {
+      let t2 = t2At(h0, h1, w, c);
+      const ta = (h0.ta[c] + (h1.ta[c] - h0.ta[c]) * w) / 100 + 150;
+      if (corr) t2 += corr(c);
+      const hn = w < 0.5 ? h0 : h1, cat = hn.cat[c];
+      if (hn.water[c]) {
+        if (cat === 3) return 2;
+        if (cat === 2 || ta < 272.15) return 1;
+        if (cat === 1) return 0;
+      }
+      return rule(t2, ta, cat === 2);
+    }
+
+    function cellMap(Ni, Nj, lat0, lon0, d) {
+      const key = Ni + 'x' + Nj + '@' + lat0 + ',' + lon0 + ',' + d;
+      if (cmap && cmapKey === key) return cmap;
+      const W = Math.ceil(Ni / STEP), H = Math.ceil(Nj / STEP);
+      const m = new Int32Array(W * H).fill(-1);
+      for (let J = 0; J < H; J++) {
+        const lat = lat0 - (J * STEP + 1) * d;
+        for (let I = 0; I < W; I++) {
+          const ij = proj(lat, lon0 + (I * STEP + 1) * d);
+          const i = Math.round(ij[0]), j = Math.round(ij[1]);
+          if (i >= 0 && j >= 0 && i < grid.nx && j < grid.ny) m[J * W + I] = j * grid.nx + i;
+        }
+      }
+      cmap = { m, W };
+      cmapKey = key;
+      return cmap;
+    }
+
+    self.onmessage = async e => {
+      const { id, refl, flag, Ni, Nj, ms } = e.data;
+      try {
+        const v0 = Math.floor(ms / 36e5) * 36e5, v1 = v0 + 36e5;
+        const [a, b] = await Promise.all([hour(v0), hour(v1), loadObs()]);
+        const h0 = a || b, h1 = b || a;
+        if (!h0) throw new Error('No HRRR');
+        const w = a && b ? (ms - v0) / 36e5 : 0;
+        const corr = corrField(h0, h1, w, ms);
+        const { m, W } = cellMap(Ni, Nj, 54.995, -129.995, 0.01);
+        const memo = new Int8Array(grid.nx * grid.ny).fill(-1);
+        const out = new Uint8Array(Ni * Nj);
+        for (let j = 0; j < Nj; j++) {
+          const row = (j / STEP | 0) * W;
+          for (let i = 0; i < Ni; i++) {
+            const k = j * Ni + i, rv = refl[k];
+            if (!rv) continue;
+            const dbz = rv / 2;
+            const c = m[row + (i / STEP | 0)];
+            let band;
+            if (c < 0) { band = BANDS[flag[k]]; if (band === undefined) continue; }
+            else { band = memo[c]; if (band < 0) { band = classAt(h0, h1, w, c, corr); memo[c] = band; } }
+            const v = band * 100 + Math.min(94, dbz);
+            out[k] = Math.max(1, Math.min(255, Math.round(v / 360 * 255)));
+          }
+        }
+        self.postMessage({ id, out }, [out.buffer]);
+      } catch (err) {
+        self.postMessage({ id, error: err.message });
+      }
+    };
+  }
+
+  const PT_SRC = [g2Sections, g2Signed32, g2Signed16, g2Grid, g2Decode, lccSetup].map(f => f.toString()).join('\n') + '\n(' + ptWorkerMain.toString() + ')();';
+
+  const PT = {
+    _w: null, _seq: 0, _pending: new Map(), _failed: false,
+    _spawn() {
+      if (this._w) return true;
+      if (this._failed || typeof Worker === 'undefined') return false;
+      try {
+        const url = URL.createObjectURL(new Blob([PT_SRC], { type: 'text/javascript' }));
+        this._w = new Worker(url);
+        URL.revokeObjectURL(url);
+        this._w.onmessage = e => {
+          const job = this._pending.get(e.data.id);
+          if (!job) return;
+          this._pending.delete(e.data.id);
+          e.data.error ? job.reject(new Error(e.data.error)) : job.resolve(e.data.out);
+        };
+        this._w.onerror = () => { this._failed = true; this._pending.forEach(j => j.reject(new Error('worker'))); this._pending.clear(); this._w = null; };
+        return true;
+      } catch (e) { this._failed = true; return false; }
+    },
+    compose(refl, flag, Ni, Nj, ms) {
+      if (!this._spawn()) return Promise.reject(new Error('No worker'));
+      const id = ++this._seq;
+      return new Promise((resolve, reject) => {
+        const tm = setTimeout(() => { if (this._pending.delete(id)) reject(new Error('timeout')); }, 90000);
+        this._pending.set(id, { resolve: v => { clearTimeout(tm); resolve(v); }, reject: e => { clearTimeout(tm); reject(e); } });
+        this._w.postMessage({ id, refl, flag, Ni, Nj, ms }, [refl.buffer, flag.buffer]);
+      });
+    }
+  };
+
   const MRMSFetch = {
     // Set this before first use. It must point at a proxy that serves
     // /mrms/latest.bin and /mrms/list, returning the raw PNG from GRIB2
@@ -392,12 +744,47 @@
     // they align cell for cell — checked rather than assumed, because a silent
     // mismatch would paint snow colours over the wrong ground.
     async _loadPtypeRefl() {
-      const [flag, refl] = await Promise.all([
-        this._fetchPhysical('ptype'),
-        this._fetchPhysical('hsr')
-      ]);
+      let pair = null, stamp = null;
+      try {
+        const r = await fetch(`${this.WORKER}/mrms/list?product=ptype&t=${Date.now()}`, { signal: AbortSignal.timeout(15000) });
+        if (r.ok) {
+          const t = [...new Set((await r.json()).times || [])].sort();
+          stamp = t[t.length - 1] || null;
+        }
+        if (stamp) pair = await Promise.all([this._fetchPhysicalAt('ptype', stamp), this._fetchPhysicalAt('hsr', stamp)]);
+      } catch (e) { pair = null; }
+      if (!pair) {
+        stamp = null;
+        pair = await Promise.all([this._fetchPhysical('ptype'), this._fetchPhysical('hsr')]);
+      }
+      return this._composeModel(pair[0], pair[1], stamp);
+    },
 
-      return this._composePtype(flag, refl);
+    _stampMs(s) {
+      const m = String(s || '').match(/^(\d{4})(\d\d)(\d\d)-(\d\d)(\d\d)(\d\d)$/);
+      return m ? Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +m[6]) : null;
+    },
+
+    async _composeModel(flag, refl, stamp) {
+      if (flag.Ni !== refl.Ni || flag.Nj !== refl.Nj) return this._composePtype(flag, refl);
+      const n = flag.Ni * flag.Nj, fb = new Uint8Array(n), rb = new Uint8Array(n);
+      for (let i = 0; i < n; i++) {
+        const f = Math.round(flag.phys[i]);
+        fb[i] = f > 0 && f < 256 ? f : 0;
+        const d = refl.phys[i];
+        rb[i] = d > 0 ? Math.min(255, Math.max(1, Math.round(d * 2))) : 0;
+      }
+      const ms = this._stampMs(stamp) || (Date.parse(refl.modified) - 60000) || Date.now();
+      try {
+        const out = await PT.compose(rb, fb, flag.Ni, flag.Nj, ms);
+        this._lastModified = flag.modified || refl.modified || null;
+        this._ptypeSource = 'model';
+        return { data: out, Ni: flag.Ni, Nj: flag.Nj, kind: 'ptyperefl', product: 'ptyperefl' };
+      } catch (e) {
+        if (global.console) console.warn('[MRMS] precip type model', e.message);
+        this._ptypeSource = 'mrms';
+        return this._composePtype(flag, refl);
+      }
     },
 
     // Compose PrecipFlag and reflectivity into the packed category*100 + dBZ field.
@@ -435,7 +822,9 @@
           this._fetchPhysicalAt('ptype', stamp),
           this._fetchPhysicalAt('hsr', stamp)
         ]);
-        return this._composePtype(flag, refl);
+        const pf = await this._composeModel(flag, refl, stamp);
+        pf.stamp = stamp;
+        return pf;
       }
       const res = await fetch(`${this.WORKER}/mrms/frame/${stamp}.bin?product=${this._product}`);
       if (!res.ok) throw new Error(`MRMS ${this._product} ${stamp} HTTP ${res.status}`);
@@ -544,15 +933,29 @@
     // two minutes, so 90s never misses a run without hammering the Worker.
     start(onData, everyMs) {
       this.stop();
+      const max = everyMs || 90000, gen = ++this._gen;
+      let last = null, miss = 0;
       const tick = async () => {
-        try { onData(await this.load(), this._lastModified); }
-        catch (e) { if (global.console) console.warn('[MRMS]', e.message); }
+        let wait = max;
+        try {
+          const f = await Promise.race([this.load(), new Promise((_, no) => setTimeout(() => no(new Error('load timeout')), 120000))]);
+          if (gen !== this._gen) return;
+          const mod = this._lastModified;
+          if (mod && mod === last) miss++; else { last = mod; miss = 0; }
+          onData(f, mod);
+          const t = Date.parse(mod);
+          if (t) {
+            const due = t + 124000 - Date.now();
+            wait = due > 0 ? Math.min(max, due) : (miss < 6 ? 10000 : max);
+          }
+        } catch (e) { if (global.console) console.warn('[MRMS]', e.message); }
+        if (gen === this._gen) this._timer = setTimeout(tick, wait);
       };
       tick();
-      this._timer = setInterval(tick, everyMs || 90000);
     },
 
-    stop() { if (this._timer) { clearInterval(this._timer); this._timer = null; } },
+    _gen: 0,
+    stop() { this._gen++; if (this._timer) { clearTimeout(this._timer); this._timer = null; } },
     lastModified() { return this._lastModified; },
 
     // Which MRMS product to fetch. Takes effect on the next load, so callers
@@ -574,7 +977,7 @@
     // Timestamps that exist UPSTREAM, newest last. Note these cannot currently
     // be fetched — see the note above. Useful only for showing what is available.
     async times() {
-      const r = await fetch(`${this.WORKER}/mrms/list?product=${this._product}`);
+      const r = await fetch(`${this.WORKER}/mrms/list?product=${this._product === 'ptyperefl' ? 'ptype' : this._product}`);
       if (!r.ok) throw new Error('MRMS list HTTP ' + r.status);
       const j = await r.json();
       // The worker lists each run twice; collapse to unique, ordered.
