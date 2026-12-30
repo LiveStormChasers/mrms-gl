@@ -31,6 +31,11 @@ function lscStranger(request) {
 }
 // Runs before every file and every answer of this site.
 export async function onRequest(context) {
-  if (lscStranger(context.request)) return new Response('Not allowed', { status: 403 });
+  // Our positions server (the stream overlay) reads this code server to server on
+  // the mrms.livestormchasers.net name and sends no address. Other websites are
+  // still refused on that name, here and by the Cloudflare rule.
+  const h = context.request.headers;
+  const ownName = new URL(context.request.url).hostname === 'mrms.livestormchasers.net' && h.get('Origin') === null && !h.get('Referer');
+  if (!ownName && lscStranger(context.request)) return new Response('Not allowed', { status: 403 });
   return context.next();
 }
