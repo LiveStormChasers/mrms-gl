@@ -36,6 +36,6 @@ export async function onRequest(context) {
   // still refused on that name, here and by the Cloudflare rule.
   const h = context.request.headers;
   const ownName = new URL(context.request.url).hostname === 'mrms.livestormchasers.net' && h.get('Origin') === null && !h.get('Referer');
-  if (!ownName && lscStranger(context.request)) return new Response('Not allowed', { status: 403 });
+  if (!ownName && lscStranger(context.request)) return new Response('Not allowed', { status: 403, headers: { 'Cache-Control': 'no-store' } });
   return context.next();
 }
